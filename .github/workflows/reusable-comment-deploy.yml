@@ -101,6 +101,7 @@ jobs:
     permissions:
       contents: read
       packages: write
+      statuses: write
     uses: $/.github/workflows/reusable-deploy.yml
     with:
       environment: staging
