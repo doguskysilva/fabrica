@@ -1,0 +1,157 @@
+name: reusable-deploy
+
+# Points the environment tag at an existing image, calls the deploy webhook and
+# waits until the app reports the expected version. Never checks out code.
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: Environment name, also used as the moving image tag
+        required: true
+        type: string
+      image:
+        description: Image name without a tag
+        required: true
+        type: string
+      sha:
+        description: Commit the image was built from
+        required: true
+        type: string
+      digest:
+        description: Image digest. Resolved from sha-<commit> when empty.
+        default: ''
+        type: string
+      base-url:
+        description: Public URL of the environment
+        required: true
+        type: string
+      version-path:
+        description: Path that returns {"version":"<commit>"}
+        default: /version
+        type: string
+      timeout-seconds:
+        description: How long to wait for the new version (below 900)
+        default: 600
+        type: number
+      require-up-to-date-with:
+        description: Refuse if the commit is behind this branch
+        default: ''
+        type: string
+      hold-reason:
+        description: When set, move the tag but do not call the webhook
+        default: ''
+        type: string
+    secrets:
+      webhook:
+        description: Deploy webhook. The deploy is skipped when empty.
+        required: false
+    outputs:
+      deployed:
+        description: "true when the new version was seen live"
+        value: ${{ jobs.deploy.outputs.deployed }}
+
+permissions: {}
+
+jobs:
+  deploy:
+    name: ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    concurrency:
+      group: deploy-${{ inputs.environment }}
+      cancel-in-progress: false
+    outputs:
+      deployed: ${{ steps.verify.outputs.deployed }}
+    steps:
+      # Checked here, inside the concurrency group, because the default branch
+      # may have moved while the image was being built.
+      - name: Check the commit is up to date
+        if: inputs.require-up-to-date-with != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ inputs.require-up-to-date-with }}
+          SHA: ${{ inputs.sha }}
+        run: |
+          behind=$(gh api "repos/$GITHUB_REPOSITORY/compare/$BRANCH...$SHA" --jq .behind_by)
+          if [ "$behind" != "0" ]; then
+            echo "::error::$SHA is $behind commit(s) behind $BRANCH."
+            exit 1
+          fi
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Move the environment tag
+        env:
+          IMAGE: ${{ inputs.image }}
+          TAG: ${{ inputs.environment }}
+          SHA: ${{ inputs.sha }}
+          DIGEST: ${{ inputs.digest }}
+        run: |
+          digest_of() {
+            docker buildx imagetools inspect "$1" --format '{{json .Manifest}}' | jq -r .digest
+          }
+          digest=${DIGEST:-$(digest_of "$IMAGE:sha-$SHA")}
+          docker buildx imagetools create --prefer-index=false --tag "$IMAGE:$TAG" "$IMAGE@$digest"
+          tagged=$(digest_of "$IMAGE:$TAG")
+          if [ "$tagged" != "$digest" ]; then
+            echo "::error::$IMAGE:$TAG is $tagged, expected $digest."
+            exit 1
+          fi
+          echo "\`$IMAGE:$TAG\` is now \`$digest\` (commit \`$SHA\`)." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Call the deploy webhook
+        id: webhook
+        env:
+          WEBHOOK: ${{ secrets.webhook }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          HOLD_REASON: ${{ inputs.hold-reason }}
+        run: |
+          if [ -n "$HOLD_REASON" ]; then
+            echo "::notice title=$ENVIRONMENT deploy skipped::$HOLD_REASON"
+            exit 0
+          fi
+          if [ -z "$WEBHOOK" ]; then
+            echo "::notice title=$ENVIRONMENT deploy skipped::No webhook secret is set for $ENVIRONMENT. The image was tagged, nothing was deployed."
+            exit 0
+          fi
+          # Anything but 200 is a refusal: some platforms answer 301 when they ignore a request.
+          status=$(curl --silent --show-error --max-time 30 --output /dev/null --write-out '%{http_code}' \
+            --request POST --header 'Content-Type: application/json' --data '{}' "$WEBHOOK")
+          if [ "$status" != "200" ]; then
+            echo "::error::The $ENVIRONMENT webhook answered HTTP $status."
+            exit 1
+          fi
+          echo "called=true" >> "$GITHUB_OUTPUT"
+
+      - name: Wait for the new version
+        id: verify
+        if: steps.webhook.outputs.called == 'true'
+        env:
+          URL: ${{ inputs.base-url }}${{ inputs.version-path }}
+          SHA: ${{ inputs.sha }}
+          TIMEOUT: ${{ inputs.timeout-seconds }}
+        run: |
+          deadline=$((SECONDS + TIMEOUT))
+          seen=''
+          while [ "$SECONDS" -lt "$deadline" ]; do
+            seen=$(curl --silent --fail --max-time 10 "$URL" | jq -r '.version // empty' 2>/dev/null) || seen=''
+            if [ "$seen" = "$SHA" ]; then
+              echo "deployed=true" >> "$GITHUB_OUTPUT"
+              echo "$URL reports \`$SHA\`." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::$URL did not report $SHA within ${TIMEOUT}s (last answer: ${seen:-none})."
+          exit 1

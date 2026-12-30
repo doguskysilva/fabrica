@@ -1,0 +1,71 @@
+name: reusable-release
+
+# For pushes to the default branch: build once, deploy to staging, then deploy
+# the same digest to production.
+on:
+  workflow_call:
+    inputs:
+      image:
+        description: Image name on ghcr.io, without a tag
+        required: true
+        type: string
+      staging-url:
+        description: Public URL of the staging environment
+        required: true
+        type: string
+      prod-url:
+        description: Public URL of the production environment
+        required: true
+        type: string
+    secrets:
+      webhook-staging:
+        description: Staging deploy webhook. Nothing is deployed when empty.
+        required: false
+      webhook-prod:
+        description: Production deploy webhook. The deploy is skipped when empty.
+        required: false
+
+permissions: {}
+
+jobs:
+  build:
+    permissions:
+      contents: read
+      packages: write
+    uses: $/.github/workflows/reusable-image.yml
+    with:
+      image: ${{ inputs.image }}
+      sha: ${{ github.sha }}
+      push: true
+      cache-write: true
+
+  staging:
+    needs: build
+    permissions:
+      contents: read
+      packages: write
+    uses: $/.github/workflows/reusable-deploy.yml
+    with:
+      environment: staging
+      image: ${{ inputs.image }}
+      sha: ${{ github.sha }}
+      digest: ${{ needs.build.outputs.digest }}
+      base-url: ${{ inputs.staging-url }}
+    secrets:
+      webhook: ${{ secrets.webhook-staging }}
+
+  prod:
+    needs: [build, staging]
+    permissions:
+      contents: read
+      packages: write
+    uses: $/.github/workflows/reusable-deploy.yml
+    with:
+      environment: prod
+      image: ${{ inputs.image }}
+      sha: ${{ github.sha }}
+      digest: ${{ needs.build.outputs.digest }}
+      base-url: ${{ inputs.prod-url }}
+      hold-reason: ${{ needs.staging.outputs.deployed != 'true' && 'Staging was not deployed, so production is not deployed either.' || '' }}
+    secrets:
+      webhook: ${{ secrets.webhook-prod }}
