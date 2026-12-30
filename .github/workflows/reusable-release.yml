@@ -1,7 +1,8 @@
 name: reusable-release
 
 # For pushes to the default branch: build once, deploy to staging, then deploy
-# the same digest to production.
+# the same digest to production. An app without staging sets `production-only`
+# and goes from the build straight to production.
 on:
   workflow_call:
     inputs:
@@ -10,13 +11,17 @@ on:
         required: true
         type: string
       staging-url:
-        description: Public URL of the staging environment
-        required: true
+        description: Public URL of the staging environment. Needed unless production-only is set.
+        default: ''
         type: string
       prod-url:
         description: Public URL of the production environment
         required: true
         type: string
+      production-only:
+        description: For apps without staging. Skip staging and deploy production right after the build.
+        default: false
+        type: boolean
     secrets:
       webhook-staging:
         description: Staging deploy webhook. Nothing is deployed when empty.
@@ -41,6 +46,7 @@ jobs:
 
   staging:
     needs: build
+    if: ${{ !inputs.production-only }}
     permissions:
       contents: read
       packages: write
@@ -57,6 +63,11 @@ jobs:
 
   prod:
     needs: [build, staging]
+    # A skipped staging job would skip this one too, so the condition is explicit.
+    # Staging may only be skipped because the caller asked for it.
+    if: >-
+      !cancelled() && needs.build.result == 'success' &&
+      (needs.staging.result == 'success' || (inputs.production-only && needs.staging.result == 'skipped'))
     permissions:
       contents: read
       packages: write
@@ -68,6 +79,6 @@ jobs:
       sha: ${{ github.sha }}
       digest: ${{ needs.build.outputs.digest }}
       base-url: ${{ inputs.prod-url }}
-      hold-reason: ${{ needs.staging.outputs.deployed != 'true' && 'Staging was not deployed, so production is not deployed either.' || '' }}
+      hold-reason: ${{ !inputs.production-only && needs.staging.outputs.deployed != 'true' && 'Staging was not deployed, so production is not deployed either.' || '' }}
     secrets:
       webhook: ${{ secrets.webhook-prod }}

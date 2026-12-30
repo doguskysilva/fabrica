@@ -1,6 +1,6 @@
 # fabrica
 
-Shared GitHub Actions workflows for building container images, deploying them to staging and production, and rolling production back. Each application keeps its `Dockerfile` and short workflows saying when to run; the logic lives here.
+Shared GitHub Actions workflows for building container images, deploying them to staging and production (or straight to production), and rolling production back. Each application keeps its `Dockerfile` and short workflows saying when to run; the logic lives here.
 
 ## About the name
 
@@ -27,7 +27,7 @@ Every deploy that calls the webhook publishes a [commit status](https://docs.git
 | `failure` | The deploy failed | Workflow run |
 | `error` | The deploy was cancelled | Workflow run |
 
-A skipped deploy (no webhook secret, or production held because staging was not deployed) publishes nothing. A status records the last deploy of that commit, not what is live now: after a rollback, the newer commit keeps its `success`. If GitHub refuses the status, the run shows a warning and the deploy carries on.
+A skipped deploy (no webhook secret, `production-only` skipping staging, or production held because staging was not deployed) publishes nothing. A status records the last deploy of that commit, not what is live now: after a rollback, the newer commit keeps its `success`. If GitHub refuses the status, the run shows a warning and the deploy carries on.
 
 The calling job must grant `statuses: write`. Without it GitHub does not start the run, so add it when you upgrade from v1.0.0. It reaches only the deploy job, which never checks out code.
 
@@ -60,7 +60,7 @@ jobs:
     concurrency:
       group: deploy-staging-pr-${{ github.event.issue.number }}
       cancel-in-progress: false
-    uses: doguskysilva/fabrica/.github/workflows/reusable-comment-deploy.yml@<sha> # v1.1.0
+    uses: doguskysilva/fabrica/.github/workflows/reusable-comment-deploy.yml@<sha> # v1.2.0
     with:
       image: ghcr.io/${{ github.repository }}
       base-url: ${{ vars.STAGING_URL }}
@@ -80,7 +80,7 @@ jobs:
 
 ### Release on push to the default branch
 
-`reusable-release.yml` builds once, deploys to staging and, only after staging is verified, deploys the same digest to production.
+`reusable-release.yml` builds once, deploys to staging and, only after staging is verified, deploys the same digest to production. For an app without staging, see [Without staging](#without-staging).
 
 ```yaml
 on:
@@ -99,7 +99,7 @@ jobs:
       contents: read
       packages: write
       statuses: write
-    uses: doguskysilva/fabrica/.github/workflows/reusable-release.yml@<sha> # v1.1.0
+    uses: doguskysilva/fabrica/.github/workflows/reusable-release.yml@<sha> # v1.2.0
     with:
       image: ghcr.io/${{ github.repository }}
       staging-url: ${{ vars.STAGING_URL }}
@@ -112,13 +112,36 @@ jobs:
 | Input | Required | Description |
 | --- | --- | --- |
 | `image` | yes | Image name without a tag |
-| `staging-url` | yes | Public URL of staging |
+| `staging-url` | unless `production-only` | Public URL of staging |
 | `prod-url` | yes | Public URL of production |
+| `production-only` | no | Default `false`. Skip staging and deploy production right after the build |
 
 | Secret | Required | Description |
 | --- | --- | --- |
-| `webhook-staging` | no | Without it nothing is deployed, production included |
+| `webhook-staging` | no | Without it nothing is deployed, production included, unless `production-only` is set |
 | `webhook-prod` | no | Without it the production deploy is skipped |
+
+#### Without staging
+
+Set `production-only: true`. The image is built, deployed to production and verified, with the `deploy/prod` status. Only this input skips staging: a missing staging secret or URL still holds production. Run your checks in the caller, before this workflow, because nothing else stands between a push and production.
+
+```yaml
+jobs:
+  release:
+    permissions:
+      contents: read
+      packages: write
+      statuses: write
+    uses: doguskysilva/fabrica/.github/workflows/reusable-release.yml@<sha> # v1.2.0
+    with:
+      image: ghcr.io/${{ github.repository }}
+      production-only: true
+      prod-url: ${{ vars.PROD_URL }}
+    secrets:
+      webhook-prod: ${{ secrets.DEPLOY_WEBHOOK_PROD }}
+```
+
+Rolling back works as below.
 
 ### Roll production back
 
@@ -142,7 +165,7 @@ jobs:
       contents: read
       packages: write
       statuses: write
-    uses: doguskysilva/fabrica/.github/workflows/reusable-rollback.yml@<sha> # v1.1.0
+    uses: doguskysilva/fabrica/.github/workflows/reusable-rollback.yml@<sha> # v1.2.0
     with:
       image: ghcr.io/${{ github.repository }}
       sha: ${{ inputs.sha }}
@@ -201,9 +224,9 @@ Reference a release by its full commit SHA with the version in a comment. GitHub
 To release, merge into `main` with CI green, then:
 
 ```bash
-git tag v1.1.0 && git tag -f v1
-git push origin v1.1.0 && git push -f origin v1
-gh release create v1.1.0 --generate-notes --verify-tag
+git tag v1.2.0 && git tag -f v1
+git push origin v1.2.0 && git push -f origin v1
+gh release create v1.2.0 --generate-notes --verify-tag
 ```
 
 ## Security rules
