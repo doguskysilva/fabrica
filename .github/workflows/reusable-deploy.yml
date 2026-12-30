@@ -2,6 +2,11 @@ name: reusable-deploy
 
 # Points the environment tag at an existing image, calls the deploy webhook and
 # waits until the app reports the expected version. Never checks out code.
+#
+# Publishes the commit status `deploy/<environment>` for a deploy that calls the
+# webhook: pending, then success only once the version was seen live, failure or
+# error otherwise. A skipped deploy publishes nothing. Reporting never fails a
+# deploy. The caller grants `statuses: write`.
 on:
   workflow_call:
     inputs:
@@ -60,12 +65,36 @@ jobs:
     permissions:
       contents: read
       packages: write
+      statuses: write
     concurrency:
       group: deploy-${{ inputs.environment }}
       cancel-in-progress: false
     outputs:
       deployed: ${{ steps.verify.outputs.deployed }}
     steps:
+      - name: Mark the deploy as pending
+        id: pending
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HAS_WEBHOOK: ${{ secrets.webhook != '' }}
+          HOLD_REASON: ${{ inputs.hold-reason }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          SHA: ${{ inputs.sha }}
+          BASE_URL: ${{ inputs.base-url }}
+        run: |
+          # Nothing is reported for a deploy that will be skipped.
+          if [ "$HAS_WEBHOOK" != "true" ] || [ -n "$HOLD_REASON" ]; then
+            exit 0
+          fi
+          echo "started=true" >> "$GITHUB_OUTPUT"
+          for _ in 1 2 3; do
+            gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" --silent \
+              -f state=pending -f context="deploy/$ENVIRONMENT" -f target_url="$BASE_URL" \
+              -f description="Deploying to $ENVIRONMENT" && exit 0
+            sleep 5
+          done
+          echo "::warning::Could not set the deploy/$ENVIRONMENT status to pending."
+
       # Checked here, inside the concurrency group, because the default branch
       # may have moved while the image was being built.
       - name: Check the commit is up to date
@@ -155,3 +184,30 @@ jobs:
           done
           echo "::error::$URL did not report $SHA within ${TIMEOUT}s (last answer: ${seen:-none})."
           exit 1
+
+      - name: Publish the deploy status
+        if: always() && steps.pending.outputs.started == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEPLOYED: ${{ steps.verify.outputs.deployed }}
+          JOB_STATUS: ${{ job.status }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          SHA: ${{ inputs.sha }}
+          BASE_URL: ${{ inputs.base-url }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          # Only the version seen live counts as success.
+          if [ "$DEPLOYED" = "true" ]; then
+            state=success url=$BASE_URL description="Verified live on $ENVIRONMENT"
+          elif [ "$JOB_STATUS" = "cancelled" ]; then
+            state=error url=$RUN_URL description="Deploy to $ENVIRONMENT cancelled"
+          else
+            state=failure url=$RUN_URL description="Deploy to $ENVIRONMENT failed"
+          fi
+          for _ in 1 2 3; do
+            gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" --silent \
+              -f state="$state" -f context="deploy/$ENVIRONMENT" -f target_url="$url" \
+              -f description="$description" && exit 0
+            sleep 5
+          done
+          echo "::warning::Could not set the deploy/$ENVIRONMENT status to $state."

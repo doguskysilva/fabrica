@@ -16,6 +16,21 @@ An application needs:
 - An endpoint, `/version` by default, returning `{"version":"<VERSION>"}`.
 - An image on `ghcr.io` that its workflows can push to.
 
+## Deploy status
+
+Every deploy that calls the webhook publishes a [commit status](https://docs.github.com/en/rest/commits/statuses) on the deployed commit, `deploy/staging` or `deploy/prod`, whether it comes from a release, a comment or a rollback.
+
+| State | When | Link |
+| --- | --- | --- |
+| `pending` | The deploy started | Environment |
+| `success` | The app reported the new version | Environment |
+| `failure` | The deploy failed | Workflow run |
+| `error` | The deploy was cancelled | Workflow run |
+
+A skipped deploy (no webhook secret, or production held because staging was not deployed) publishes nothing. A status records the last deploy of that commit, not what is live now: after a rollback, the newer commit keeps its `success`. If GitHub refuses the status, the run shows a warning and the deploy carries on.
+
+The calling job must grant `statuses: write`. Without it GitHub does not start the run, so add it when you upgrade from v1.0.0. It reaches only the deploy job, which never checks out code.
+
 ## Usage
 
 Replace `<sha>` with the full commit SHA of the release you use (see [Versioning](#versioning)). Each calling job must grant the permissions shown, because a called workflow cannot raise them.
@@ -40,11 +55,12 @@ jobs:
     permissions:
       contents: read
       packages: write
+      statuses: write
       pull-requests: write
     concurrency:
       group: deploy-staging-pr-${{ github.event.issue.number }}
       cancel-in-progress: false
-    uses: doguskysilva/fabrica/.github/workflows/reusable-comment-deploy.yml@<sha> # v1.0.0
+    uses: doguskysilva/fabrica/.github/workflows/reusable-comment-deploy.yml@<sha> # v1.1.0
     with:
       image: ghcr.io/${{ github.repository }}
       base-url: ${{ vars.STAGING_URL }}
@@ -82,7 +98,8 @@ jobs:
     permissions:
       contents: read
       packages: write
-    uses: doguskysilva/fabrica/.github/workflows/reusable-release.yml@<sha> # v1.0.0
+      statuses: write
+    uses: doguskysilva/fabrica/.github/workflows/reusable-release.yml@<sha> # v1.1.0
     with:
       image: ghcr.io/${{ github.repository }}
       staging-url: ${{ vars.STAGING_URL }}
@@ -124,7 +141,8 @@ jobs:
     permissions:
       contents: read
       packages: write
-    uses: doguskysilva/fabrica/.github/workflows/reusable-rollback.yml@<sha> # v1.0.0
+      statuses: write
+    uses: doguskysilva/fabrica/.github/workflows/reusable-rollback.yml@<sha> # v1.1.0
     with:
       image: ghcr.io/${{ github.repository }}
       sha: ${{ inputs.sha }}
@@ -158,7 +176,7 @@ The three workflows above use these two, which can also be called directly.
 
 Output: `digest`.
 
-`reusable-deploy.yml` moves an environment tag, calls the webhook and verifies the version. It never checks out code. The caller grants `contents: read` and `packages: write`.
+`reusable-deploy.yml` moves an environment tag, calls the webhook and verifies the version. It never checks out code. The caller grants `contents: read`, `packages: write` and `statuses: write`.
 
 | Input | Required | Default | Description |
 | --- | --- | --- | --- |
